@@ -1,0 +1,8 @@
+dist
+node_modules
+model
+__pycache__
+sound
+results
+testdata
+*.log

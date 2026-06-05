@@ -1,0 +1,34 @@
+# Parakeet TDT 0.6B v2 with TensorRT Execution Provider (FP16 + FP8).
+#
+# Stage 1: pull model files (encoder/decoder/joiner ONNX + tokens) out of the
+# existing ORT-based image so we don't have to re-download from HF.
+FROM sliftist/parakeet-test:latest AS models
+
+# Stage 2: NVIDIA TensorRT base — has TRT 10.x, CUDA 12.x, cuDNN, trtexec.
+FROM nvcr.io/nvidia/tensorrt:24.12-py3
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Python deps. ORT 1.21+ ships TensorRT EP that links against TRT 10.7 (matches the base image).
+# nvidia-modelopt[onnx] handles FP8 PTQ on ONNX models.
+RUN pip install --upgrade pip && pip install \
+        numpy \
+        librosa==0.11.0 \
+        soundfile==0.13.1 \
+        jiwer==4.0.0 \
+        cuda-python \
+        "nvidia-modelopt[onnx]>=0.27"
+
+WORKDIR /app
+
+# Model files (~3.6 GB FP32 weights, ~1.2 GB FP16 weights — kept verbatim).
+COPY --from=models /app/model /app/model
+
+# Our scripts (single source of truth shared with the native uv setup).
+COPY py/ /app/
+
+ENTRYPOINT ["python3"]
+CMD ["run_trt.py", "--help"]

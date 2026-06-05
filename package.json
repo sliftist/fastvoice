@@ -1,0 +1,30 @@
+{
+  "name": "fastvoice",
+  "private": true,
+  "scripts": {
+    "parakeet": "docker run --rm --gpus all -v D:/repos/fastvoice/testdata:/data -v D:/repos/fastvoice/results:/app/results sliftist/parakeet-test run_test.py --data-dir /data",
+    "build-trt": "docker build -f Dockerfile.trt -t fastvoice-trt .",
+    "parakeet-trt": "docker run --rm --gpus all -v D:/repos/fastvoice/testdata:/data -v D:/repos/fastvoice/results:/app/results fastvoice-trt run_trt.py --data-dir /data",
+    "quantize-fp8": "docker run --rm --gpus all -v D:/repos/fastvoice/testdata:/data -v D:/repos/fastvoice/results:/app/results fastvoice-trt quantize_fp8.py --data-dir /data --model-dir /app/model",
+    "build-engine": "docker run --rm --gpus all -v D:/repos/fastvoice/results:/app/results fastvoice-trt build_engine.py",
+    "make-manifest": "docker run --rm -v D:/repos/fastvoice/testdata:/data fastvoice-trt make_manifest.py",
+    "extract-model": "docker create --name fastvoice-extract sliftist/parakeet-test && docker cp fastvoice-extract:/app/model D:/repos/fastvoice/ && docker rm fastvoice-extract",
+    "uv": "python -m uv --project py",
+    "sync": "yarn uv sync --verbose",
+    "py": "yarn uv run python",
+    "parakeet-trt-native": "yarn py py/run_trt.py --model-dir D:/repos/fastvoice/model --data-dir D:/repos/fastvoice/testdata --results-dir D:/repos/fastvoice/results",
+    "quantize-fp8-native": "yarn py py/quantize_fp8.py --model-dir D:/repos/fastvoice/model --data-dir D:/repos/fastvoice/testdata --results-dir D:/repos/fastvoice/results",
+    "build-engine-native": "yarn py py/build_engine.py --model-dir D:/repos/fastvoice/model --results-dir D:/repos/fastvoice/results",
+    "make-manifest-native": "yarn py py/make_manifest.py --data-dir D:/repos/fastvoice/testdata",
+    "voice": "yarn py -u py/voice.py",
+    "start": "yarn typenode ./main.ts"
+  },
+  "dependencies": {
+    "koffi": "^2.10.0",
+    "node-global-key-listener": "^0.3.0",
+    "socket-function": "^0.41.0",
+    "typenode": "^5.4.3",
+    "ws": "^8.18.0",
+    "yaml": "^2.5.0"
+  }
+}

@@ -1,0 +1,33 @@
+{
+    "compilerOptions": {
+        "strict": true,
+        "module": "CommonJS",
+        "esModuleInterop": true,
+        "allowSyntheticDefaultImports": true,
+        "moduleResolution": "node",
+        "target": "ES2020",
+        "lib": [
+            "ESNext",
+            "dom",
+            "dom.iterable"
+        ],
+        "types": [
+            "node"
+        ],
+        "skipLibCheck": true,
+        "inlineSourceMap": true,
+        "inlineSources": true
+    },
+    "include": [
+        "main.ts",
+        "virtualkeyboard.ts"
+    ],
+    "exclude": [
+        "node_modules",
+        "py",
+        ".venv",
+        "model",
+        "results",
+        "testdata"
+    ]
+}

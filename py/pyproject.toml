@@ -1,0 +1,24 @@
+[project]
+name = "fastvoice"
+version = "0.1.0"
+description = "Parakeet TDT 0.6B v2 ASR via TensorRT (FP8 encoder, FP16 decoder/joiner)."
+requires-python = ">=3.11,<3.13"
+
+dependencies = [
+    "numpy",
+    "librosa==0.11.0",
+    "soundfile==0.13.1",
+    "jiwer==4.0.0",
+    "cuda-python",
+    "cupy-cuda12x",
+    "tensorrt==10.7.0",
+    "tensorrt-cu12-bindings==10.7.0",
+    "tensorrt-cu12-libs==10.7.0",
+    "onnx",
+    "onnxruntime-gpu",
+    "nvidia-modelopt[onnx]>=0.27",
+    # voice.py streaming + websocket
+    "sounddevice",
+    "websocket-server",
+    "websockets",
+]
