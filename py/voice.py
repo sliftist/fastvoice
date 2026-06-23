@@ -51,6 +51,15 @@ INPUT_RING_BUFFER_SECONDS = 2.0
 TRANSCRIBE_INTERVAL_SECONDS = 1.0
 STABLE_AGE_SECONDS = 1.5
 CONTEXT_KEEP_SECONDS = 7.0
+# Global "never type the same word twice in a row" guard. If the last word we
+# actually typed (across passes, across sessions) has the same normalized text
+# as the next emit candidate AND there is no punctuation separating them AND
+# the gap is within this window, the candidate is dropped. People almost never
+# say "word word" with no punctuation between, so the false-positive rate is
+# tiny; the window just keeps very-old state from suppressing a legitimate
+# repeat hours later. Punctuation between resets the guard immediately — we
+# only ever suppress a literal "word space same-word" sequence.
+GLOBAL_DUP_WINDOW_SECONDS = 5.0
 
 # ====== Silence detection ======
 SILENCE_THRESHOLD = 0.005
@@ -201,6 +210,19 @@ onOutputText = placeholder
 
 lastEmittedChar = ''
 sessionEmittedAny = False
+
+# Global dup-guard state: the last word we actually typed and when its audio
+# ended. Persists across passes AND across sessions; only reset implicitly when
+# punctuation is typed (which sets lastTypedWordNorm = '') or by the time
+# window. See GLOBAL_DUP_WINDOW_SECONDS.
+lastTypedWordNorm = ''
+lastTypedWordEndProg = 0.0
+
+def _normalizeWordText(s: str) -> str:
+    return ''.join(c for c in s.lower() if c.isalnum())
+
+def _endsWithPunctuation(text: str) -> bool:
+    return bool(text) and not text[-1].isalnum()
 
 import json as _json
 def writeOutput(text):
@@ -479,6 +501,30 @@ def transcribeAndEmit(final):
             'quiet': quiet,
         })
 
+    # Global "no two identical words in a row" guard. Walk the candidate emits
+    # in order, tracking the last word we would actually type and whether the
+    # next word is separated from it by anything other than whitespace. If a
+    # candidate's normalized text equals the previous typed word AND no
+    # punctuation has appeared since AND the gap is under
+    # GLOBAL_DUP_WINDOW_SECONDS, demote to echo. Punctuation in/after a typed
+    # word clears the tracked word, so "scraping. scraping" passes through.
+    global lastTypedWordNorm, lastTypedWordEndProg
+    for w in classified:
+        if w['bucket'] != 'emit':
+            continue
+        norm = _normalizeWordText(w['text'])
+        if not norm:
+            continue
+        if (
+            lastTypedWordNorm
+            and norm == lastTypedWordNorm
+            and (w['endProg'] - lastTypedWordEndProg) < GLOBAL_DUP_WINDOW_SECONDS
+        ):
+            w['bucket'] = 'echo'
+            continue
+        lastTypedWordNorm = '' if _endsWithPunctuation(w['text']) else norm
+        lastTypedWordEndProg = w['endProg']
+
     nowProg = time.time() - PROGRAM_START_TIME
     chunk = {
         'words': classified,
@@ -608,6 +654,58 @@ def onOutputText(text):
 
 print('STARTING_LISTENING')
 threading.Thread(target=server.run_forever, daemon=True).start()
+
+
+# ====== Remote PCM audio over WebSocket ======
+# Accepts raw 16 kHz / mono / int16 PCM from a separate source (e.g. the
+# remotecontrol viewer, which captures from a remote mic and resamples on
+# the browser side). Each binary frame is pushed straight into audio_queue
+# in exactly the format audio_capture.py produces, so the transcribe loop
+# doesn't need to know it's coming from a different source.
+REMOTE_AUDIO_WS_HOST = '127.0.0.1'
+REMOTE_AUDIO_WS_PORT = 6763
+
+def _runRemoteAudioServer():
+    import asyncio
+    import websockets
+
+    async def handler(ws):
+        peer = getattr(ws, 'remote_address', None)
+        print(f'remote-audio: client {peer} connected')
+        bytes_total = 0
+        try:
+            async for msg in ws:
+                if not isinstance(msg, (bytes, bytearray)):
+                    continue
+                chunk_dur = (len(msg) // 2) / SAMPLE_RATE
+                recvWall = time.time()
+                micWall = recvWall - chunk_dur
+                micProgSec  = micWall  - PROGRAM_START_TIME
+                recvProgSec = recvWall - PROGRAM_START_TIME
+                audio_queue.put((bytes(msg), micProgSec, recvProgSec))
+                bytes_total += len(msg)
+        except Exception as e:
+            print(f'remote-audio: handler error {e!r}')
+        finally:
+            print(f'remote-audio: client {peer} disconnected ({bytes_total}B)')
+
+    async def run():
+        async with websockets.serve(
+            handler, REMOTE_AUDIO_WS_HOST, REMOTE_AUDIO_WS_PORT,
+            max_size=None,
+        ):
+            print(f'remote-audio: listening on ws://'
+                  f'{REMOTE_AUDIO_WS_HOST}:{REMOTE_AUDIO_WS_PORT}')
+            await asyncio.Future()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run())
+    except Exception as e:
+        print(f'remote-audio: loop crashed {e!r}')
+
+threading.Thread(target=_runRemoteAudioServer, daemon=True).start()
 
 
 # ====== Parent process watchdog ======
