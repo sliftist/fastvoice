@@ -23,6 +23,8 @@ import onnxruntime as ort
 import soundfile as sf
 import jiwer
 
+from gpu_arch import add_gpu_argument, engine_candidates, resolve_gpu_arch
+
 # NeMo Conformer preprocessor params (parakeet-tdt-0.6b-v2 uses these exactly).
 SAMPLE_RATE = 16000
 N_MELS = 128
@@ -560,7 +562,10 @@ def main():
     ap.add_argument('--provider', default='trt', choices=['cpu', 'cuda', 'trt'])
     ap.add_argument('--cache-dir', default=None,
                     help='ORT TensorRT EP engine-cache directory. Defaults to <results-dir>/trt_cache.')
+    add_gpu_argument(ap)
     args = ap.parse_args()
+
+    arch = resolve_gpu_arch(args.gpu)
 
     model_dir   = Path(args.model_dir)
     data_dir    = Path(args.data_dir)
@@ -574,7 +579,9 @@ def main():
     def resolve_and_load(name: str, sub_label: str, cache_sub: str):
         # Search model_dir (read-only originals) then results_dir (custom artefacts)
         # then treat as absolute. Routes .engine files through the raw TensorRT runner.
-        candidates = [model_dir / name, results_dir / name, Path(name)]
+        candidates = [d / c
+                      for c in engine_candidates(name, arch)
+                      for d in (model_dir, results_dir, Path('.'))]
         path = next((p for p in candidates if p.exists()), None)
         if path is None:
             raise FileNotFoundError(f'{sub_label} {name!r} not found in any of {candidates}')

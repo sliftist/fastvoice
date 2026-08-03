@@ -16,8 +16,11 @@ pipeline:
   decoder  → targets:1x1, target_length:1, states.1:2x1x640, onnx::Slice_3:2x1x640
   joiner   → encoder_outputs:1x1024x1, decoder_outputs:1x640x1
 
+Engines are written with the target architecture in the filename (see gpu_arch)
+because a plan built for one arch cannot be deserialized on another.
+
 Usage:
-  python3 build_engine.py --profile encoder --onnx encoder_fp8.onnx
+  python3 build_engine.py --profile encoder --onnx encoder_fp8.onnx --gpu 5000
   python3 build_engine.py --profile decoder --onnx decoder.onnx --fp16 --no-strongly-typed
   python3 build_engine.py --profile joiner  --onnx joiner.onnx  --fp16 --no-strongly-typed
 """
@@ -28,6 +31,8 @@ import time
 from pathlib import Path
 
 import tensorrt as trt
+
+from gpu_arch import add_gpu_argument, resolve_gpu_arch, tagged_engine_name
 
 
 # Mel-frame bounds for the encoder. ~64 ≈ 0.64s of audio, ~4096 ≈ 41s.
@@ -116,7 +121,12 @@ def main():
                     help='Allow FP16 tactics. Use for unquantized FP32 ONNX (decoder/joiner) '
                          'together with --no-strongly-typed.')
     ap.add_argument('--workspace-mb', type=int, default=4096)
+    add_gpu_argument(ap)
     args = ap.parse_args()
+
+    # The plan is only loadable on the arch it is built on, so the arch goes in
+    # the filename and the build refuses to run on a card it doesn't match.
+    arch = resolve_gpu_arch(args.gpu)
 
     results_dir = Path(args.results_dir)
     model_dir = Path(args.model_dir)
@@ -129,10 +139,10 @@ def main():
         onnx_path = next((p for p in candidates if p.exists()), candidates[0])
 
     if args.output:
-        out_arg = Path(args.output)
+        out_arg = Path(tagged_engine_name(args.output, arch))
         out_path = out_arg if out_arg.is_absolute() else results_dir / out_arg
     else:
-        out_path = results_dir / (onnx_path.stem + '.engine')
+        out_path = results_dir / tagged_engine_name(onnx_path.stem + '.engine', arch)
 
     if not onnx_path.exists():
         print(f'ERROR: ONNX not found: {onnx_path}', file=sys.stderr)

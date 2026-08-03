@@ -11,9 +11,18 @@ dependencies = [
     "jiwer==4.0.0",
     "cuda-python",
     "cupy-cuda12x",
-    "tensorrt==10.7.0",
-    "tensorrt-cu12-bindings==10.7.0",
-    "tensorrt-cu12-libs==10.7.0",
+    # cupy JIT-compiles its kernels with whatever nvrtc it finds first; a system
+    # CUDA toolkit older than 12.8 emits no sm_120 code and every kernel launch
+    # dies with CUDA_ERROR_NO_BINARY_FOR_GPU on Blackwell. Pinning the wheel puts
+    # a new enough nvrtc inside the venv.
+    "nvidia-cuda-nvrtc-cu12>=12.8",
+    # 10.7 has no sm_120 kernels, so it cannot build or run engines on Blackwell
+    # (RTX 50-series). 10.13 covers Ada and Blackwell from one install.
+    # The plain `tensorrt` meta-package now resolves to the CUDA 13 variant; the
+    # rest of the stack (cupy-cuda12x, onnxruntime-gpu) is CUDA 12, so pin cu12.
+    "tensorrt-cu12==10.13.3.9",
+    "tensorrt-cu12-bindings==10.13.3.9",
+    "tensorrt-cu12-libs==10.13.3.9",
     "onnx",
     "onnxruntime-gpu",
     "nvidia-modelopt[onnx]>=0.27",

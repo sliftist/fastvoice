@@ -5,14 +5,16 @@
 FROM sliftist/parakeet-test:latest AS models
 
 # Stage 2: NVIDIA TensorRT base — has TRT 10.x, CUDA 12.x, cuDNN, trtexec.
-FROM nvcr.io/nvidia/tensorrt:24.12-py3
+# Must stay >= 25.02 (TRT >= 10.8): older bases have no sm_120 kernels and fail
+# on Blackwell / RTX 50-series.
+FROM nvcr.io/nvidia/tensorrt:25.10-py3
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Python deps. ORT 1.21+ ships TensorRT EP that links against TRT 10.7 (matches the base image).
+# Python deps. The TRT bindings come from the base image; only the extras below are pip'd.
 # nvidia-modelopt[onnx] handles FP8 PTQ on ONNX models.
 RUN pip install --upgrade pip && pip install \
         numpy \

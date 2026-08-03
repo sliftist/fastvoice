@@ -21,10 +21,10 @@ Architecture (copied from voice2.py; only the model layer changes):
 
 Only the parakeet TDT FP8 TRT path is supported here. The CPU/whisper, fp16,
 fp8-via-Transformer-Engine, and NeMo-from-pretrained branches from voice2.py
-are dropped: this binary needs the three engines (encoder_fp8.engine +
-decoder.engine + joiner.engine) under FASTVOICE_RESULTS_DIR or a path passed
-on the CLI.
+are dropped: this binary needs the three engines (encoder_fp8 + decoder +
+joiner) built for the selected --gpu architecture under FASTVOICE_RESULTS_DIR.
 """
+import argparse
 import os
 import sys
 import threading
@@ -103,6 +103,15 @@ MODEL_PRODUCES_PUNCTUATION = True
 MODEL_DISPLAY_NAME = 'parakeet-tdt-0.6b-v2 (FP8 TRT)'
 
 
+from gpu_arch import add_gpu_argument, engine_candidates, resolve_gpu_arch
+
+_argParser = argparse.ArgumentParser(description='Streaming Parakeet-TDT FP8 transcriber.')
+add_gpu_argument(_argParser)
+ARGS = _argParser.parse_args()
+
+GPU_ARCH = resolve_gpu_arch(ARGS.gpu)
+
+
 # Import after the constants so run_trt.py picks up our path conventions if it
 # ever reads them (it doesn't today, but cheaper than another module).
 from pathlib import Path
@@ -138,12 +147,17 @@ class _TrtTranscriber:
         model_dir = Path(MODEL_DIR)
 
         def resolve(name: str) -> Path:
-            for c in (results_dir / name, model_dir / name, Path(name)):
-                if c.exists():
-                    return c
-            raise FileNotFoundError(f'engine {name!r} not found (looked in {results_dir}, {model_dir})')
+            tried = []
+            for candidate in engine_candidates(name, GPU_ARCH):
+                for c in (results_dir / candidate, model_dir / candidate, Path(candidate)):
+                    if c.exists():
+                        return c
+                    tried.append(c)
+            raise FileNotFoundError(
+                f'engine {name!r} not found for {GPU_ARCH.display}; looked at {tried}. '
+                f'Build it with: yarn build-engine-native --gpu {GPU_ARCH.aliases[0]}')
 
-        print(f'Loading TRT engines from {results_dir}...')
+        print(f'Loading {GPU_ARCH.name} TRT engines from {results_dir}...')
         self.encoder = TRTEngineRunner(str(resolve(ENCODER_ENGINE)), 'voice/encoder')
         self.decoder = TRTEngineRunner(str(resolve(DECODER_ENGINE)), 'voice/decoder')
         self.joiner  = TRTEngineRunner(str(resolve(JOINER_ENGINE)),  'voice/joiner')
@@ -177,8 +191,6 @@ class _TrtTranscriber:
 model = None
 def loadModel():
     global model
-    if not (8, 9) <= _gpu_capability():
-        raise RuntimeError('Parakeet FP8 requires sm_89 (Ada / RTX 40-series) or newer.')
     print(f'Loading {MODEL_DISPLAY_NAME}...')
     model = _TrtTranscriber()
     print(f'{MODEL_DISPLAY_NAME} loaded. Warming up...')
@@ -188,16 +200,6 @@ def loadModel():
     except Exception as e:
         print(f'Warmup error (ignored): {e!r}')
     print(f'Warmup done in {time.time() - warmupStart:.2f}s.')
-
-
-def _gpu_capability():
-    """Return (major, minor) for device 0 via cuda-python (no torch dep)."""
-    from cuda.bindings import runtime as cudart
-    err, major = cudart.cudaDeviceGetAttribute(
-        cudart.cudaDeviceAttr.cudaDevAttrComputeCapabilityMajor, 0)
-    err, minor = cudart.cudaDeviceGetAttribute(
-        cudart.cudaDeviceAttr.cudaDevAttrComputeCapabilityMinor, 0)
-    return (int(major), int(minor))
 
 
 loadModel()

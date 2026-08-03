@@ -15,8 +15,9 @@
     "parakeet-trt-native": "yarn py py/run_trt.py --model-dir D:/repos/fastvoice/model --data-dir D:/repos/fastvoice/testdata --results-dir D:/repos/fastvoice/results",
     "quantize-fp8-native": "yarn py py/quantize_fp8.py --model-dir D:/repos/fastvoice/model --data-dir D:/repos/fastvoice/testdata --results-dir D:/repos/fastvoice/results",
     "build-engine-native": "yarn py py/build_engine.py --model-dir D:/repos/fastvoice/model --results-dir D:/repos/fastvoice/results",
+    "build-engines-native": "yarn build-engine-native --profile encoder --onnx encoder_fp8.onnx && yarn build-engine-native --profile decoder --onnx decoder.onnx --fp16 --no-strongly-typed && yarn build-engine-native --profile joiner --onnx joiner.onnx --fp16 --no-strongly-typed",
     "make-manifest-native": "yarn py py/make_manifest.py --data-dir D:/repos/fastvoice/testdata",
-    "voice": "yarn py -u py/voice.py",
+    "voice": "yarn py -u py/voice.py --gpu 5000",
     "start": "yarn typenode ./main.ts"
   },
   "dependencies": {
