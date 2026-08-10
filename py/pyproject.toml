@@ -1,14 +1,26 @@
 [project]
 name = "fastvoice"
 version = "0.1.0"
-description = "Parakeet TDT 0.6B v2 ASR via TensorRT (FP8 encoder, FP16 decoder/joiner)."
+description = "Parakeet TDT 0.6B v2 ASR on NVIDIA (TensorRT, FP8 encoder + FP16 decoder/joiner) or AMD (ONNX Runtime DirectML)."
 requires-python = ">=3.11,<3.13"
 
+# Everything vendor-specific lives in an extra: the CUDA stack cannot even be installed usefully next to the
+# DirectML one, because onnxruntime-gpu and onnxruntime-directml are two different wheels that both own the
+# `onnxruntime` import name.
 dependencies = [
     "numpy",
     "librosa==0.11.0",
     "soundfile==0.13.1",
     "jiwer==4.0.0",
+    "onnx",
+    # voice.py streaming + websocket
+    "sounddevice",
+    "websocket-server",
+    "websockets",
+]
+
+[project.optional-dependencies]
+cuda = [
     "cuda-python",
     "cupy-cuda12x",
     # cupy JIT-compiles its kernels with whatever nvrtc it finds first; a system
@@ -23,11 +35,12 @@ dependencies = [
     "tensorrt-cu12==10.13.3.9",
     "tensorrt-cu12-bindings==10.13.3.9",
     "tensorrt-cu12-libs==10.13.3.9",
-    "onnx",
     "onnxruntime-gpu",
     "nvidia-modelopt[onnx]>=0.27",
-    # voice.py streaming + websocket
-    "sounddevice",
-    "websocket-server",
-    "websockets",
 ]
+directml = [
+    "onnxruntime-directml",
+]
+
+[tool.uv]
+conflicts = [[{ extra = "cuda" }, { extra = "directml" }]]

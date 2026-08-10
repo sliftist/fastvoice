@@ -19,10 +19,7 @@ Architecture (copied from voice2.py; only the model layer changes):
             ↓
     main.ts                       — types the "emit" words into the focused window.
 
-Only the parakeet TDT FP8 TRT path is supported here. The CPU/whisper, fp16,
-fp8-via-Transformer-Engine, and NeMo-from-pretrained branches from voice2.py
-are dropped: this binary needs the three engines (encoder_fp8 + decoder +
-joiner) built for the selected --gpu architecture under FASTVOICE_RESULTS_DIR.
+The model layer follows the detected GPU (see gpu_arch): NVIDIA runs the three FP8/FP16 TensorRT engines built for the selected --gpu architecture under FASTVOICE_RESULTS_DIR, AMD runs the ONNX graphs under FASTVOICE_MODEL_DIR on ONNX Runtime's DirectML EP. The CPU/whisper, fp8-via-Transformer-Engine, and NeMo-from-pretrained branches from voice2.py are dropped.
 """
 import argparse
 import os
@@ -49,16 +46,17 @@ INPUT_RING_BUFFER_SECONDS = 2.0
 
 # ====== Streaming algorithm ======
 TRANSCRIBE_INTERVAL_SECONDS = 1.0
-STABLE_AGE_SECONDS = 1.5
+STABLE_AGE_SECONDS = 2.3
 CONTEXT_KEEP_SECONDS = 7.0
 # Global "never type the same word twice in a row" guard. If the last word we
 # actually typed (across passes, across sessions) has the same normalized text
-# as the next emit candidate AND there is no punctuation separating them AND
-# the gap is within this window, the candidate is dropped. People almost never
-# say "word word" with no punctuation between, so the false-positive rate is
-# tiny; the window just keeps very-old state from suppressing a legitimate
-# repeat hours later. Punctuation between resets the guard immediately — we
-# only ever suppress a literal "word space same-word" sequence.
+# as the next emit candidate AND the gap is within this window, the candidate is
+# dropped. Punctuation is stripped before comparing and does NOT reset the
+# guard: the duplicates this exists to kill are pass-boundary re-emissions, and
+# those routinely carry punctuation ("on. on."), so exempting them defeated the
+# guard entirely. People almost never say "word word" back to back, so the
+# false-positive rate is tiny; the window just keeps very-old state from
+# suppressing a legitimate repeat hours later.
 GLOBAL_DUP_WINDOW_SECONDS = 5.0
 
 # ====== Silence detection ======
@@ -79,6 +77,8 @@ COLOR_EMIT = '\033[92m'      # bright green — stable, being emitted on this pa
 COLOR_EMIT_QUIET = '\033[32m'
 COLOR_HELD = '\033[93m'      # bright yellow — detected but still inside unstable window
 COLOR_HELD_QUIET = '\033[33m'
+COLOR_REVISED = '\033[91m'   # bright red   — echo whose text no longer matches what we already typed
+COLOR_REVISED_QUIET = '\033[31m'
 COLOR_RESET = '\033[0m'
 
 
@@ -93,41 +93,62 @@ def _stamp():
 MODEL_DIR   = os.environ.get('FASTVOICE_MODEL_DIR',   'D:/repos/fastvoice/model')
 RESULTS_DIR = os.environ.get('FASTVOICE_RESULTS_DIR', 'D:/repos/fastvoice/results')
 
-ENCODER_ENGINE = os.environ.get('FASTVOICE_ENCODER_ENGINE', 'encoder_fp8.engine')
-DECODER_ENGINE = os.environ.get('FASTVOICE_DECODER_ENGINE', 'decoder.engine')
-JOINER_ENGINE  = os.environ.get('FASTVOICE_JOINER_ENGINE',  'joiner.engine')
-
 # Hypothesis carries punctuation? NeMo parakeet does. Used by main.ts to skip its
 # sentence-break injection on continuation chunks.
 MODEL_PRODUCES_PUNCTUATION = True
-MODEL_DISPLAY_NAME = 'parakeet-tdt-0.6b-v2 (FP8 TRT)'
 
 
-from gpu_arch import add_gpu_argument, engine_candidates, resolve_gpu_arch
+from gpu_arch import (
+    BACKEND_DIRECTML,
+    PRECISION_FP16,
+    add_gpu_argument,
+    add_precision_argument,
+    engine_candidates,
+    resolve_gpu_arch,
+    resolve_precision,
+)
 
-_argParser = argparse.ArgumentParser(description='Streaming Parakeet-TDT FP8 transcriber.')
+_argParser = argparse.ArgumentParser(description='Streaming Parakeet-TDT transcriber.')
 add_gpu_argument(_argParser)
+add_precision_argument(_argParser)
 ARGS = _argParser.parse_args()
 
 GPU_ARCH = resolve_gpu_arch(ARGS.gpu)
+PRECISION = resolve_precision(GPU_ARCH, ARGS.precision)
+
+# Which artefacts to load is a property of the detected card: TRT engines on NVIDIA, ONNX graphs on AMD. The
+# env vars stay as the per-file escape hatch for both.
+ENCODER_MODEL = os.environ.get('FASTVOICE_ENCODER_ENGINE', GPU_ARCH.encoder_model_for(PRECISION))
+DECODER_MODEL = os.environ.get('FASTVOICE_DECODER_ENGINE', GPU_ARCH.decoder_model)
+JOINER_MODEL  = os.environ.get('FASTVOICE_JOINER_ENGINE',  GPU_ARCH.joiner_model)
+
+MODEL_DISPLAY_NAME = f'parakeet-tdt-0.6b-v2 ({GPU_ARCH.backend}: {ENCODER_MODEL})'
 
 
 # Import after the constants so run_trt.py picks up our path conventions if it
 # ever reads them (it doesn't today, but cheaper than another module).
 from pathlib import Path
 from run_trt import (
+    ENCODER_MIN_T_FRAMES,
+    ENCODER_WINDOW_FRAMES,
+    HOP_LEN,
+    OrtDeviceDecoder,
     TRTEngineRunner,
+    encoder_steps,
+    encoder_window,
+    make_session,
     mel_features,
+    mel_frame_count,
     load_tokens,
     tdt_greedy_decode_device,
     tokens_to_words,
 )
+from gpu_arch import DML_DEVICE
 
-# Min T-feature length the encoder TRT engine was built for (matches
-# ENCODER_T_MIN in build_engine.py). Short audio (≤ ~0.64s) must be zero-padded
-# up to this before the encoder call; we still pass the unpadded T as `length`
-# so the encoder + decoder only walk real frames.
-ENCODER_MIN_T_FRAMES = 64
+# Longest audio a single transcribe pass may cover. Sized to the encoder window so the DirectML backend always
+# sees the one input shape it has a compiled plan for; CONTEXT_KEEP_SECONDS keeps the buffer well under this in
+# normal use, so the cap only ever bites when nothing is being emitted at all.
+MAX_BUFFER_SECONDS = ENCODER_WINDOW_FRAMES * HOP_LEN / SAMPLE_RATE
 
 
 class _Result:
@@ -137,62 +158,107 @@ class _Result:
         self.timestamp = {'word': words}
 
 
-class _TrtTranscriber:
-    """Loads the three TRT engines once, then services transcribe() calls
-    sequentially from the streaming thread. Not thread-safe — the engines share
-    a CUDA stream and bound buffers that mutate per call."""
+def _resolveModelFile(name: str) -> Path:
+    """Locate an engine/ONNX file by name under results/ then model/, then as given."""
+    results_dir = Path(RESULTS_DIR)
+    model_dir = Path(MODEL_DIR)
+    tried = []
+    for candidate in engine_candidates(name, GPU_ARCH):
+        for c in (results_dir / candidate, model_dir / candidate, Path(candidate)):
+            if c.exists():
+                return c
+            tried.append(c)
+    if not name.endswith('.engine'):
+        hint = 'Extract the ONNX models with: yarn extract-model'
+    elif PRECISION == PRECISION_FP16:
+        hint = 'Build it with: yarn build-encoder-fp16-native'
+    else:
+        hint = f'Build it with: yarn build-engines-native --gpu {GPU_ARCH.aliases[0]}'
+    raise FileNotFoundError(
+        f'model {name!r} not found for {GPU_ARCH.display}; looked at {tried}. {hint}')
+
+
+class _Transcriber:
+    """Feature extraction + hypothesis assembly, shared by both GPU backends.
+
+    Services transcribe() calls sequentially from the streaming thread; not thread-safe, since the backends
+    hold bound buffers (TRT) or a single session state (ORT) that mutate per call.
+    """
 
     def __init__(self):
-        results_dir = Path(RESULTS_DIR)
-        model_dir = Path(MODEL_DIR)
-
-        def resolve(name: str) -> Path:
-            tried = []
-            for candidate in engine_candidates(name, GPU_ARCH):
-                for c in (results_dir / candidate, model_dir / candidate, Path(candidate)):
-                    if c.exists():
-                        return c
-                    tried.append(c)
-            raise FileNotFoundError(
-                f'engine {name!r} not found for {GPU_ARCH.display}; looked at {tried}. '
-                f'Build it with: yarn build-engine-native --gpu {GPU_ARCH.aliases[0]}')
-
-        print(f'Loading {GPU_ARCH.name} TRT engines from {results_dir}...')
-        self.encoder = TRTEngineRunner(str(resolve(ENCODER_ENGINE)), 'voice/encoder')
-        self.decoder = TRTEngineRunner(str(resolve(DECODER_ENGINE)), 'voice/decoder')
-        self.joiner  = TRTEngineRunner(str(resolve(JOINER_ENGINE)),  'voice/joiner')
-        self.tokens = load_tokens(model_dir / 'tokens.txt')
+        self.tokens = load_tokens(Path(MODEL_DIR) / 'tokens.txt')
 
     def transcribe(self, audios, timestamps=True, **_ignored):
         results = []
         for audio in audios:
-            feats = mel_features(audio.astype(np.float32, copy=False))   # [128, T_feat]
-            real_T = feats.shape[1]
-            # Engine's min profile is T=64; pad shorter clips with zeros and let
-            # `length` (still real_T) gate how far the encoder + decoder walk.
-            if real_T < ENCODER_MIN_T_FRAMES:
-                pad = np.zeros((feats.shape[0], ENCODER_MIN_T_FRAMES - real_T), dtype=np.float32)
-                feats = np.concatenate([feats, pad], axis=1)
-            feats_batched = feats[np.newaxis, :, :]
-            length = np.array([real_T], dtype=np.int64)
-            enc_outs = self.encoder.run(None, {
-                'audio_signal': feats_batched, 'length': length,
-            })
-            enc_len = int(enc_outs[1][0])
-
-            emissions = tdt_greedy_decode_device(
-                self.encoder, self.decoder, self.joiner, enc_len,
-            )
+            emissions = self._decode(audio.astype(np.float32, copy=False))
             text, words = tokens_to_words(emissions, self.tokens)
             results.append(_Result(text, words))
         return results
+
+    def _decode(self, audio) -> list[tuple[int, int]]:
+        raise NotImplementedError
+
+
+class _TrtTranscriber(_Transcriber):
+    """NVIDIA path: three pre-built TensorRT engines sharing one CUDA stream, decoded entirely on-device."""
+
+    def __init__(self):
+        super().__init__()
+        print(f'Loading {GPU_ARCH.name} TRT engines from {RESULTS_DIR}...')
+        self.encoder = TRTEngineRunner(str(_resolveModelFile(ENCODER_MODEL)), 'voice/encoder')
+        self.decoder = TRTEngineRunner(str(_resolveModelFile(DECODER_MODEL)), 'voice/decoder')
+        self.joiner  = TRTEngineRunner(str(_resolveModelFile(JOINER_MODEL)),  'voice/joiner')
+
+    def _decode(self, audio):
+        real_T = mel_frame_count(audio.size)
+        # The engine's min profile is T=64; `length` still carries the real frame count, so the encoder and
+        # the decoder only walk real frames.
+        feats = mel_features(audio, pad_to_frames=max(real_T, ENCODER_MIN_T_FRAMES))
+        enc_outs = self.encoder.run(None, {
+            'audio_signal': feats[np.newaxis, :, :],
+            'length': np.array([real_T], dtype=np.int64),
+        })
+        enc_len = int(enc_outs[1][0])
+        return tdt_greedy_decode_device(self.encoder, self.decoder, self.joiner, enc_len)
+
+
+class _OrtTranscriber(_Transcriber):
+    """AMD path: the plain ONNX graphs on ONNX Runtime's DirectML EP.
+
+    Two things make this as fast as the TRT path is on NVIDIA. The encoder is always handed the same input
+    shape, because DirectML compiles its plan for the first shape a session sees and runs anything else ~6x
+    slower forever after (see ENCODER_WINDOW_FRAMES). And the greedy loop keeps the recurrent state in device
+    memory across steps (see OrtDeviceDecoder), the same trick tdt_greedy_decode_device plays with CUDA.
+    """
+
+    def __init__(self):
+        super().__init__()
+        cache_dir = Path(RESULTS_DIR) / 'ort_cache'
+        provider = 'dml' if GPU_ARCH.backend == BACKEND_DIRECTML else 'cuda'
+        print(f'Loading {GPU_ARCH.name} ONNX models via {provider} from {MODEL_DIR}...')
+        self.encoder = make_session(str(_resolveModelFile(ENCODER_MODEL)), provider, 'voice/encoder', cache_dir)
+        self.decoder = make_session(str(_resolveModelFile(DECODER_MODEL)), provider, 'voice/decoder', cache_dir)
+        self.joiner  = make_session(str(_resolveModelFile(JOINER_MODEL)),  provider, 'voice/joiner',  cache_dir)
+        self.greedy = OrtDeviceDecoder(self.decoder, self.joiner, DML_DEVICE)
+
+    def _decode(self, audio):
+        real_T = mel_frame_count(audio.size)
+        # The padded tail is real (silent) audio as far as the model is concerned — `length` covers it, and
+        # the greedy loop is what stops at the real frames.
+        feats = mel_features(audio, pad_to_frames=encoder_window(real_T))
+        enc_outs = self.encoder.run(None, {
+            'audio_signal': feats[np.newaxis, :, :],
+            'length': np.array([feats.shape[1]], dtype=np.int64),
+        })
+        return self.greedy.run(enc_outs[0], encoder_steps(real_T))
 
 
 model = None
 def loadModel():
     global model
     print(f'Loading {MODEL_DISPLAY_NAME}...')
-    model = _TrtTranscriber()
+    model = _OrtTranscriber() if GPU_ARCH.backend == BACKEND_DIRECTML else _TrtTranscriber()
     print(f'{MODEL_DISPLAY_NAME} loaded. Warming up...')
     warmupStart = time.time()
     try:
@@ -214,17 +280,19 @@ lastEmittedChar = ''
 sessionEmittedAny = False
 
 # Global dup-guard state: the last word we actually typed and when its audio
-# ended. Persists across passes AND across sessions; only reset implicitly when
-# punctuation is typed (which sets lastTypedWordNorm = '') or by the time
+# ended. Persists across passes AND across sessions; only aged out by the time
 # window. See GLOBAL_DUP_WINDOW_SECONDS.
 lastTypedWordNorm = ''
 lastTypedWordEndProg = 0.0
 
+# Per-session record of what we actually typed, with the audio span each word
+# covered: [{'startProg', 'endProg', 'norm'}]. Only used to notice that a later
+# pass decoded already-typed audio as different words — the text is already out,
+# so this is diagnostics, not correction. Pruned alongside the audio buffer.
+typedWords = []
+
 def _normalizeWordText(s: str) -> str:
     return ''.join(c for c in s.lower() if c.isalnum())
-
-def _endsWithPunctuation(text: str) -> bool:
-    return bool(text) and not text[-1].isalnum()
 
 import json as _json
 def writeOutput(text):
@@ -356,6 +424,7 @@ def _dumpSessionWave():
 def resetSession():
     global audioBuffer, audioBufferQueueLags, bufferStartProgSec, emittedProgSec, sessionStarted, silenceCount, lastTranscribeProgSec, sessionEmittedAny, sessionFirstAudioProgSec, sessionFirstProcessProgSec
     _dumpSessionWave()
+    typedWords.clear()
     audioBuffer = []
     audioBufferQueueLags = []
     bufferStartProgSec = 0.0
@@ -368,26 +437,69 @@ def resetSession():
     sessionFirstProcessProgSec = 0.0
 
 
+def _isRevisionOfTypedWord(startProg, endProg, text) -> bool:
+    """True when this pass decoded already-typed audio as a different word. Matched by
+    largest time overlap rather than index, because a re-decode freely splits and merges
+    words ("Individual pause" -> "Rachel paused"), so positions do not line up."""
+    norm = _normalizeWordText(text)
+    if not norm:
+        return False
+    best = None
+    bestOverlap = 0.0
+    for typed in typedWords:
+        overlap = min(endProg, typed['endProg']) - max(startProg, typed['startProg'])
+        if overlap > bestOverlap:
+            bestOverlap = overlap
+            best = typed
+    return best is not None and best['norm'] != norm
+
+
 def bufferEndProgSec():
     if not audioBuffer:
         return bufferStartProgSec
     return bufferStartProgSec + sum(len(c) for c in audioBuffer) / SAMPLE_RATE
 
 
+def _dropOldestChunk():
+    global bufferStartProgSec
+    bufferStartProgSec += len(audioBuffer[0]) / SAMPLE_RATE
+    audioBuffer.pop(0)
+    if audioBufferQueueLags:
+        audioBufferQueueLags.pop(0)
+
+
+_bufferCapReported = False
+
 def trimBuffer():
     """Drop chunks whose end-time is older than (emittedProgSec - CONTEXT_KEEP_SECONDS).
     All un-emitted audio is preserved; only excess left-context is dropped."""
-    global audioBuffer, audioBufferQueueLags, bufferStartProgSec
+    global audioBuffer, audioBufferQueueLags, bufferStartProgSec, _bufferCapReported
     targetStart = max(0.0, emittedProgSec - CONTEXT_KEEP_SECONDS)
+    while typedWords and typedWords[0]['endProg'] <= targetStart:
+        typedWords.pop(0)
     while audioBuffer:
         chunkEnd = bufferStartProgSec + len(audioBuffer[0]) / SAMPLE_RATE
         if chunkEnd <= targetStart:
-            bufferStartProgSec = chunkEnd
-            audioBuffer.pop(0)
-            if audioBufferQueueLags:
-                audioBufferQueueLags.pop(0)
+            _dropOldestChunk()
         else:
             break
+
+    # Nothing above bounds the buffer when the model emits nothing at all (music, a stuck mic), and a buffer
+    # past the encoder window would cost a shape the backend has no fast path for. Un-emitted audio older
+    # than the window is not recoverable anyway — the model has already declined to transcribe it.
+    over = bufferEndProgSec() - bufferStartProgSec - MAX_BUFFER_SECONDS
+    if over <= 0:
+        _bufferCapReported = False
+        return
+    droppedStart = bufferStartProgSec
+    while audioBuffer and bufferEndProgSec() - bufferStartProgSec > MAX_BUFFER_SECONDS:
+        _dropOldestChunk()
+    if not _bufferCapReported:
+        _bufferCapReported = True
+        print(f'{_stamp()} buffer hit the {MAX_BUFFER_SECONDS:.2f}s cap with nothing emitted since '
+              f'{emittedProgSec:.2f}s: dropped {bufferStartProgSec - droppedStart:.2f}s, '
+              f'buffer now {droppedStart:.2f}s..{bufferEndProgSec():.2f}s -> '
+              f'{bufferStartProgSec:.2f}s..{bufferEndProgSec():.2f}s')
 
 
 def _onChunkConsole(chunk):
@@ -406,7 +518,10 @@ def _onChunkConsole(chunk):
     }
     coloredParts = []
     for x in words:
-        loud, quietColor = bucketColors[x['bucket']]
+        if x['revised']:
+            loud, quietColor = COLOR_REVISED, COLOR_REVISED_QUIET
+        else:
+            loud, quietColor = bucketColors[x['bucket']]
         color = quietColor if x['quiet'] else loud
         coloredParts.append(f"{color}{x['text']}{COLOR_RESET}")
     print(
@@ -426,6 +541,10 @@ def _onChunkWrite(chunk):
     if text:
         writeOutput(' ' + text)
     emittedProgSec = max(emittedProgSec, emitItems[-1]['endProg'])
+    for x in emitItems:
+        norm = _normalizeWordText(x['text'])
+        if norm:
+            typedWords.append({'startProg': x['startProg'], 'endProg': x['endProg'], 'norm': norm})
 
 
 CHUNK_SUBSCRIBERS = [_onChunkConsole, _onChunkWrite]
@@ -501,15 +620,14 @@ def transcribeAndEmit(final):
             'endProg': wEndProg,
             'bucket': bucket,
             'quiet': quiet,
+            'revised': bucket == 'echo' and _isRevisionOfTypedWord(wStartProg, wEndProg, w['word']),
         })
 
     # Global "no two identical words in a row" guard. Walk the candidate emits
-    # in order, tracking the last word we would actually type and whether the
-    # next word is separated from it by anything other than whitespace. If a
-    # candidate's normalized text equals the previous typed word AND no
-    # punctuation has appeared since AND the gap is under
-    # GLOBAL_DUP_WINDOW_SECONDS, demote to echo. Punctuation in/after a typed
-    # word clears the tracked word, so "scraping. scraping" passes through.
+    # in order, tracking the last word we would actually type. If a candidate's
+    # normalized text equals the previous typed word and the gap is under
+    # GLOBAL_DUP_WINDOW_SECONDS, demote to echo. Normalization strips
+    # punctuation, so "on. on." and "on on" are both caught.
     global lastTypedWordNorm, lastTypedWordEndProg
     for w in classified:
         if w['bucket'] != 'emit':
@@ -524,7 +642,7 @@ def transcribeAndEmit(final):
         ):
             w['bucket'] = 'echo'
             continue
-        lastTypedWordNorm = '' if _endsWithPunctuation(w['text']) else norm
+        lastTypedWordNorm = norm
         lastTypedWordEndProg = w['endProg']
 
     nowProg = time.time() - PROGRAM_START_TIME

@@ -21,6 +21,7 @@ because a plan built for one arch cannot be deserialized on another.
 
 Usage:
   python3 build_engine.py --profile encoder --onnx encoder_fp8.onnx --gpu 5000
+  python3 build_engine.py --profile encoder --onnx encoder.onnx --output encoder_fp16.engine --fp16 --no-strongly-typed
   python3 build_engine.py --profile decoder --onnx decoder.onnx --fp16 --no-strongly-typed
   python3 build_engine.py --profile joiner  --onnx joiner.onnx  --fp16 --no-strongly-typed
 """
@@ -30,9 +31,13 @@ import sys
 import time
 from pathlib import Path
 
-import tensorrt as trt
-
-from gpu_arch import add_gpu_argument, resolve_gpu_arch, tagged_engine_name
+from gpu_arch import (
+    BACKEND_TENSORRT,
+    add_gpu_argument,
+    require_backend,
+    resolve_gpu_arch,
+    tagged_engine_name,
+)
 
 
 # Mel-frame bounds for the encoder. ~64 ≈ 0.64s of audio, ~4096 ≈ 41s.
@@ -66,6 +71,10 @@ def profile_shapes(profile: str) -> list[tuple[str, tuple, tuple, tuple]]:
 
 def build(onnx_path: Path, out_path: Path, profile: str,
           strongly_typed: bool, fp16: bool, workspace_mb: int) -> None:
+    # Imported here rather than at module scope so the arch check below produces the real error on a machine
+    # with no TensorRT installed, instead of an ImportError that names neither the card nor the alternative.
+    import tensorrt as trt
+
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
 
@@ -127,6 +136,9 @@ def main():
     # The plan is only loadable on the arch it is built on, so the arch goes in
     # the filename and the build refuses to run on a card it doesn't match.
     arch = resolve_gpu_arch(args.gpu)
+    require_backend(arch, BACKEND_TENSORRT,
+                    'building a TensorRT engine (the DirectML backend runs the ONNX graphs directly, '
+                    'so there is nothing to build)')
 
     results_dir = Path(args.results_dir)
     model_dir = Path(args.model_dir)
