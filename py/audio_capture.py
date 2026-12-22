@@ -14,12 +14,30 @@ Wall-clock times are absolute time.time() values; the parent subtracts its
 own PROGRAM_START_TIME to convert to "program seconds".
 """
 
+import glob
 import os
 import struct
 import sys
 import threading
 import time
 import queue as _queue
+
+
+def requireOwnSoundServer():
+    runtimeDir = os.environ.get("PIPEWIRE_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR") or ""
+    if runtimeDir and os.path.exists(os.path.join(runtimeDir, "pipewire-0")):
+        return
+    others = sorted(glob.glob("/run/user/*/pipewire-0"))
+    if others:
+        raise RuntimeError(
+            f"[capture] [pid {os.getpid()}] no PipeWire server in {runtimeDir!r} "
+            f"(PIPEWIRE_RUNTIME_DIR={os.environ.get('PIPEWIRE_RUNTIME_DIR')!r}, XDG_RUNTIME_DIR={os.environ.get('XDG_RUNTIME_DIR')!r}), "
+            f"only another session's at {others}; refusing to record from the wrong server"
+        )
+
+
+if sys.platform.startswith("linux"):
+    requireOwnSoundServer()
 
 import sounddevice as sd
 
@@ -45,6 +63,16 @@ _paClockOffset = None
 _adcWarned = False
 
 
+# Set when the device can't record at SAMPLE_RATE itself.
+_resampler = None
+_captureRate = SAMPLE_RATE
+_resampledPending = b""
+# Raw ALSA has no sound server buffering behind it, and "high" latency there is barely one block, so a short
+# scheduling hiccup loses audio. Ask for a deep buffer, read in small blocks to keep the delay down.
+RAW_ALSA_BLOCK_SECONDS = 0.04
+RAW_ALSA_LATENCY_SECONDS = 0.5
+
+
 def handle_audio_data(audio_data, frames, t, status):
     global _paClockOffset, _adcWarned
     if status:
@@ -52,7 +80,7 @@ def handle_audio_data(audio_data, frames, t, status):
         # if we still see this, something is wrong at the driver level.
         print(f"[capture] Audio status (non-fatal): {status}", file=sys.stderr, flush=True)
     recvWallSec = time.time()
-    chunkDur = frames / SAMPLE_RATE
+    chunkDur = frames / _captureRate
     if t.inputBufferAdcTime > 0:
         if _paClockOffset is None:
             _paClockOffset = time.time() - t.currentTime
@@ -68,7 +96,44 @@ def handle_audio_data(audio_data, frames, t, status):
         micWallSec = recvWallSec - chunkDur
     # Copy out of PortAudio's buffer before returning — the callback is the
     # only place that's guaranteed to see fresh samples.
-    _outQueue.put((audio_data.tobytes(), micWallSec, recvWallSec))
+    if _resampler is None:
+        _outQueue.put((audio_data.tobytes(), micWallSec, recvWallSec))
+    else:
+        _queueResampled(audio_data, micWallSec, recvWallSec)
+
+
+def _queueResampled(audio_data, micWallSec, recvWallSec):
+    """Resample a block and queue it in SAMPLES_PER_CHUNK pieces; the parent counts silence in whole chunks."""
+    global _resampledPending
+    chunkBytes = SAMPLES_PER_CHUNK * 2
+    micWallSec -= len(_resampledPending) / 2 / SAMPLE_RATE
+    _resampledPending += _resampler.resample_chunk(audio_data[:, 0]).tobytes()
+    while len(_resampledPending) >= chunkBytes:
+        _outQueue.put((_resampledPending[:chunkBytes], micWallSec, recvWallSec))
+        _resampledPending = _resampledPending[chunkBytes:]
+        micWallSec += SECONDS_PER_CHUNK
+
+
+def prepareLinuxInput():
+    """Choose the microphone and, if it can't do 16 kHz (raw ALSA hardware), set up resampling."""
+    global _resampler, _captureRate
+    from alsa_mic import pick_input_device, raise_capture_volume
+    device = pick_input_device()
+    info = sd.query_devices(device, "input")
+    raise_capture_volume(info)
+    try:
+        sd.check_input_settings(device=device, channels=1, samplerate=SAMPLE_RATE, dtype="int16")
+    except sd.PortAudioError:
+        import soxr
+        for rate in (48000, int(info["default_samplerate"])):
+            try:
+                sd.check_input_settings(device=device, channels=1, samplerate=rate, dtype="int16")
+            except sd.PortAudioError:
+                continue
+            _captureRate = rate
+            _resampler = soxr.ResampleStream(rate, SAMPLE_RATE, 1, dtype="int16")
+            break
+    return device
 
 
 def writerLoop():
@@ -86,13 +151,15 @@ def writerLoop():
 
 def main():
     threading.Thread(target=writerLoop, daemon=True).start()
+    device = prepareLinuxInput() if sys.platform.startswith("linux") else None
     with sd.InputStream(
         callback=handle_audio_data,
+        device=device,
         channels=1,
-        blocksize=SAMPLES_PER_CHUNK,
-        samplerate=SAMPLE_RATE,
+        blocksize=int(_captureRate * (RAW_ALSA_BLOCK_SECONDS if _resampler else SECONDS_PER_CHUNK)),
+        samplerate=_captureRate,
         dtype="int16",
-        latency="high",
+        latency=RAW_ALSA_LATENCY_SECONDS if _resampler else "high",
     ) as stream:
         try:
             info = sd.query_devices(stream.device, "input")
@@ -101,7 +168,7 @@ def main():
         except Exception:
             devName, devHigh = "?", 0.0
         print(
-            f"[capture] device='{devName}' stream.latency={stream.latency:.3f}s "
+            f"[capture] device='{devName}' rate={_captureRate} stream.latency={stream.latency:.3f}s "
             f"default_high_input_latency={devHigh:.3f}s",
             file=sys.stderr, flush=True,
         )

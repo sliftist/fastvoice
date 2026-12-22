@@ -4,10 +4,11 @@ import os from "os";
 import { blue, magenta, red } from "socket-function/src/formatting/logColors";
 import fs from "fs";
 import { lazy } from "socket-function/src/caching";
-import { typeText } from "./virtualkeyboard";
+import { captureTypingTarget, TypingTarget, typeText } from "./virtualkeyboard";
 import { runInSerial } from "socket-function/src/batching";
 import { delay } from "socket-function/src/batching";
 import { GlobalKeyboardListener } from "node-global-key-listener";
+import { beep, KEY_KP6, listenToKeys, swallowKeyInHyprland } from "./linuxinput";
 
 // Beep feedback for voice-typing toggle. The ffi-napi based kernel32.Beep
 // call from voicetyping/main.ts doesn't build cleanly against current Node
@@ -26,14 +27,12 @@ const kernel32 = {
 // 
 // State for voice typing toggle
 let isVoiceTypingEnabled = true;
+let typingGeneration = 0;
 
 // I guess I could just use audio typing. Are we not logging how long it took to measure it? Okay, so I was thinking will this work? for long sentences? It's definitely gonna mess up our punctuation. but I think it's not too bad. I don't know if we should reduce our minimum sentence. gap thing. And I mean if we talk in sentences. and we end the sentence and then we start the next sentence, I think it'll work fairly well. 
 
-// Setup global keyboard listener
-const keyboard = new GlobalKeyboardListener();
-
-// Play a sound using the Windows API
 async function playSound(frequency: number, duration: number) {
+    if (os.platform() === "linux") return beep(frequency, duration);
     if (os.platform() !== "win32") return;
     return new Promise<void>((resolve, reject) => {
         try {
@@ -48,12 +47,13 @@ async function playSound(frequency: number, duration: number) {
 // Toggle voice typing and play feedback sound
 async function toggleVoiceTyping() {
     isVoiceTypingEnabled = !isVoiceTypingEnabled;
+    typingGeneration++;
     // Play different frequencies for on/off
     console.log(magenta(`Voice typing ${isVoiceTypingEnabled ? "enabled" : "disabled"}`));
+    sendTypingState();
     await playSound(isVoiceTypingEnabled ? 1200 : 100, 500);
 }
 
-// Active connection to voice2.py — used by hotkeys to send commands like FLUSH.
 let activeVoiceWs: ws | null = null;
 
 function sendVoiceCommand(cmd: string) {
@@ -66,28 +66,30 @@ function sendVoiceCommand(cmd: string) {
     console.log(magenta(`Sent "${cmd}" to voice2`));
 }
 
-// Track ctrl key state so we can suppress voice typing while it's held.
-// Typing characters into a ctrl-modified shortcut would fire unintended
-// commands in the focused app (ctrl+s, ctrl+a, etc.) — never safe.
-let ctrlDown = false;
-void keyboard.addListener(function (e) {
-    const { name, state } = e;
-    if (name === "LEFT CTRL" || name === "RIGHT CTRL") {
-        ctrlDown = state === "DOWN";
-    }
-    if (name === "NUMPAD 6" && state === "DOWN") {
-        console.log("Toggling voice typing");
-        setTimeout(() => void toggleVoiceTyping(), 0);
-        return true;
-    }
-    if (name === "NUMPAD 1" && state === "DOWN") {
-        // Tell voice2.py to finalize whatever it has pending right now (final
-        // transcribe pass on the current session, then reset). No press-and-hold
-        // recording — just a "finish now" trigger.
-        sendVoiceCommand("FLUSH");
-        return true;
-    }
-});
+function sendTypingState() {
+    sendVoiceCommand(isVoiceTypingEnabled ? "TYPING_ENABLED" : "TYPING_DISABLED");
+}
+
+function onToggleKey() {
+    console.log("Toggling voice typing");
+    setTimeout(() => void toggleVoiceTyping(), 0);
+}
+if (os.platform() === "linux") {
+    // Exit normally on a signal, so the exit handlers in linuxinput run.
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => process.exit());
+    swallowKeyInHyprland(KEY_KP6);
+    listenToKeys((code, down) => {
+        if (code === KEY_KP6 && down) onToggleKey();
+    });
+} else {
+    void new GlobalKeyboardListener().addListener(function (e) {
+        const { name, state } = e;
+        if (name === "NUMPAD 6" && state === "DOWN") {
+            onToggleKey();
+            return true;
+        }
+    });
+}
 
 let getReplaces = lazy(() => {
     let rawFile = fs.readFileSync("replaces.yaml", "utf8");
@@ -112,90 +114,25 @@ setInterval(() => {
     getReplaces.reset();
 }, 5000);
 
-let history = "";
-let prevInsideQuote = false;
-// Last non-whitespace character we typed out. Used to decide whether to inject
-// a sentence-ending period when a new chunk starts with a capital letter —
-// the model often produces capital starts across chunks but no trailing punct
-// on the prior chunk, leaving sentences glued together without a break.
-let lastTypedChar = "";
-const onText = runInSerial(async function onText(text: string) {
-    // Return early if voice typing is disabled
-    if (!isVoiceTypingEnabled) return;
-    if (ctrlDown) {
-        console.log(magenta(`Ctrl held — dropping voice text: ${JSON.stringify(text)}`));
-        return;
-    }
+type SpeechSession = {
+    id: number;
+    generation: number;
+    target: Promise<TypingTarget | null>;
+    lastTypedChar: string;
+};
 
-    // Wire protocol from voice2.py: every message is JSON with { text, continuation, punctuation }.
-    // `continuation` = true when the chunk is part of an in-progress utterance
-    // and the hallucination filters should be skipped.
-    // `punctuation` = true when the model itself emits periods/capitals — in
-    // that case we skip the sentence-break injection below.
-    let isContinuation = false;
-    let modelProducesPunctuation = false;
-    try {
-        const parsed = JSON.parse(text);
-        if (parsed && typeof parsed.text === "string") {
-            text = parsed.text;
-            isContinuation = parsed.continuation === true;
-            modelProducesPunctuation = parsed.punctuation === true;
-        }
-    } catch {
-        // If it doesn't parse as JSON, treat the raw string as a fresh chunk
-        // (e.g. for back-compat or manual testing via websocket).
-    }
+const escapeLiteralText = (text: string) => text.replace(/[\\^]/g, character => "\\" + character);
 
-    // Replace non-ascii characters with ""
-    text = text.replace(/[^\x00-\xFF]/g, "");
+const onText = runInSerial(async function onText(
+    session: SpeechSession, text: string, isContinuation: boolean, modelProducesPunctuation: boolean,
+) {
+    const target = await session.target;
+    if (!target || !isVoiceTypingEnabled || session.generation !== typingGeneration) return;
+    const { lastTypedChar } = session;
+
     console.log(blue((isContinuation ? "[cont] " : "") + JSON.stringify(text)));
 
-    // Phrases the model commonly hallucinates from silence/noise. If the WHOLE
-    // chunk is just one of these (case/punctuation-insensitive), drop the
-    // entire chunk and emit nothing.
-    const DROP_IF_WHOLE_OUTPUT = [
-        "thank you",
-        "thank you so much",
-        "thanks",
-        "thanks for watching",
-        "thanks for watching!",
-        "bye",
-        "bye bye",
-        "you",
-        "okay",
-        "ok",
-        "mm",
-        "hmm",
-        "uh huh",
-    ];
-    // Phrases stripped from the END of any chunk. Whisper tends to tack these
-    // on as a sign-off when transcribing speech that trails into silence.
-    const STRIP_AT_END = ["bye", "thank you", "thanks"];
-
-    const normalize = (s: string) => s.toLowerCase().replace(/[.!?,]+$/g, "").trim();
-
-    // Only apply hallucination filters to fresh-utterance chunks. Continuation
-    // chunks (part of speech we've already started typing) keep all their text.
-    if (!isContinuation) {
-        if (DROP_IF_WHOLE_OUTPUT.includes(normalize(text))) {
-            console.log(magenta(`Dropping hallucinated whole-chunk: ${JSON.stringify(text)}`));
-            return;
-        }
-
-        // Strip trailing sign-offs. Loop because there can be multiple in a row
-        // ("...okay. Thank you. Bye.").
-        while (true) {
-            const trimmed = text.replace(/[\s.!?,]+$/g, "");
-            const lower = trimmed.toLowerCase();
-            const hit = STRIP_AT_END.find(p => lower.endsWith(p) && (lower.length === p.length || /\s/.test(lower[lower.length - p.length - 1])));
-            if (!hit) break;
-            const cutAt = trimmed.length - hit.length;
-            text = trimmed.substring(0, cutAt);
-            console.log(magenta(`Stripped trailing "${hit}" — now: ${JSON.stringify(text)}`));
-        }
-
-        if (!text.trim()) return;
-    }
+    if (!text.trim()) return;
 
     // Remove filler words. Use of filler words can cause the AI to start using low-quality training data.
     const fillerWords = ["uh", "uhs", "um"];
@@ -249,16 +186,19 @@ const onText = runInSerial(async function onText(text: string) {
 
     text = text.trim() + " ";
 
-    let replaces = getReplaces();
-    let anyReplaces = false;
+    const replaces = getReplaces();
+    let hasShortcut = false;
+    text = escapeLiteralText(text);
     for (let [key, value] of Object.entries(replaces)) {
+        key = escapeLiteralText(key);
         if (text.toLowerCase().includes(key.toLowerCase())) {
-            anyReplaces = true;
+            const replacement = String(value);
+            hasShortcut ||= replacement.includes("^");
             key = key.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            text = text.replaceAll(new RegExp(key, "gi"), value);
+            text = text.replaceAll(new RegExp(key, "gi"), () => replacement);
         }
     }
-    if (text.includes("^")) {
+    if (hasShortcut) {
         text = text.trim();
         if (text.endsWith(".")) {
             text = text.slice(0, -1);
@@ -290,13 +230,6 @@ const onText = runInSerial(async function onText(text: string) {
         }
     }
 
-    history += text;
-    //console.log(green(JSON.stringify(text)));
-
-    if (ctrlDown) {
-        console.log(magenta(`Ctrl held — dropping voice text: ${JSON.stringify(text)}`));
-        return;
-    }
     // Log every string handed to typeText so we can diff against voice2's
     // console hypothesis lines and pin down where any duplicate is born.
     try {
@@ -304,13 +237,13 @@ const onText = runInSerial(async function onText(text: string) {
     } catch (err) {
         console.error("typed.log write failed:", (err as Error).stack ?? err);
     }
-    await typeText(text);
+    await typeText(target, text);
 
     // Update lastTypedChar to the last non-whitespace char of what we just typed,
     // so the next chunk's period-injection decision sees the right state.
     const trimmedRight = text.replace(/\s+$/, "");
     if (trimmedRight) {
-        lastTypedChar = trimmedRight[trimmedRight.length - 1];
+        session.lastTypedChar = trimmedRight[trimmedRight.length - 1];
     }
 });
 
@@ -343,12 +276,40 @@ async function main() {
             activeVoiceWs = wsClient;
             wsClient.on("open", () => {
                 console.log("Connected");
+                sendTypingState();
             });
             wsClient.on("unexpected-response", (req, res) => {
                 console.error("Unexpected response", req, res);
             });
+            let session: SpeechSession | undefined;
             wsClient.on("message", (data: ws.Data) => {
-                onText(data.toString()).catch(console.error);
+                if (!isVoiceTypingEnabled) return;
+                let message;
+                try {
+                    message = JSON.parse(data.toString());
+                } catch {
+                    console.warn("Ignoring dictation without a speech-start event");
+                    return;
+                }
+                if (message?.event === "speech-start" && Number.isSafeInteger(message.sessionId)) {
+                    // Start capture immediately. The typing queue may still be delivering older chunks.
+                    session = {
+                        id: message.sessionId,
+                        generation: typingGeneration,
+                        lastTypedChar: "",
+                        target: captureTypingTarget().catch(err => {
+                            console.warn("Could not capture dictation target:", err);
+                            return null;
+                        }),
+                    };
+                } else if (typeof message?.text === "string" && message.text.trim()) {
+                    if (!session || message.sessionId !== session.id) {
+                        console.warn("Ignoring dictation without a matching speech-start event");
+                        return;
+                    }
+                    onText(session, message.text, message.continuation === true, message.punctuation === true)
+                        .catch(console.error);
+                }
             });
             wsClient.on("error", (err) => {
                 console.error(err);

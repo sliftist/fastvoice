@@ -20,6 +20,7 @@
     },
     "include": [
         "main.ts",
+        "linuxinput.ts",
         "virtualkeyboard.ts"
     ],
     "exclude": [

@@ -1,0 +1,14 @@
+[Unit]
+Description=fastvoice typing: types what fastvoice hears
+RequiresMountsFor=/mnt/pool
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+WorkingDirectory=/mnt/pool/repos/fastvoice
+ExecStart=/usr/bin/yarn start
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

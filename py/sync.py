@@ -6,14 +6,12 @@ Pass an explicit extra to override: `yarn sync cuda` / `yarn sync directml`. Any
 
 `ensure_extra` is the same install driven from a run command instead of by hand — see voice_launch.py. Which extra a venv currently holds is read off the files in site-packages rather than a marker this module writes, so a `uv sync` run from anywhere still gives the right answer.
 """
-import subprocess
 import sys
-from pathlib import Path
 
 from gpu_arch import EXTRA_CUDA, EXTRA_DIRECTML, detect_install_extra
+from uv_env import site_packages, uv_call, venv_dir
 
-PROJECT_DIR = Path(__file__).resolve().parent
-SITE_PACKAGES = PROJECT_DIR / '.venv' / 'Lib' / 'site-packages'
+SITE_PACKAGES = site_packages()
 
 # A package only the winning extra installs. `cuda` is cuda-python's import name; onnxruntime is common to both
 # extras, so DirectML is identified by the native library its wheel alone ships.
@@ -30,10 +28,9 @@ def current_extra() -> str | None:
 
 
 def sync(extra: str, passthrough: list[str] | None = None) -> int:
-    cmd = [sys.executable, '-m', 'uv', 'sync',
-           '--project', str(PROJECT_DIR), '--extra', extra, *(passthrough or [])]
-    print(f'+ {" ".join(cmd)}')
-    return subprocess.call(cmd)
+    args = ['sync', '--extra', extra, *(passthrough or [])]
+    print(f'+ uv {" ".join(args)}  (venv {venv_dir()})', flush=True)
+    return uv_call(args)
 
 
 def ensure_extra(extra: str) -> None:

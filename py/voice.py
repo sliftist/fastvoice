@@ -60,13 +60,23 @@ CONTEXT_KEEP_SECONDS = 7.0
 GLOBAL_DUP_WINDOW_SECONDS = 5.0
 
 # ====== Silence detection ======
-SILENCE_THRESHOLD = 0.005
+# DO NOT DECREASE THIS! If it seems like the sound is very quiet, It's probably because some application lowered the microphone volume. Raise it back to maximum, and it'll work fine. I have found whispering is 0.015, on average, with peaks at 0.025, so... 0.01 should catch all actual speech.
+SILENCE_THRESHOLD = 0.02
 SEGMENT_GAP_SECONDS = 2.0
 SILENCE_CHUNK_COUNT = int(SEGMENT_GAP_SECONDS / SECONDS_PER_CHUNK)
 PRE_START_SILENCE_KEEP = 2
+WORD_RMS_WINDOW_SECONDS = 0.02
 
 # ====== Misc ======
-WEBSOCKET_PORT = 6762
+DEFAULT_WEBSOCKET_PORT = 6762
+DEFAULT_REMOTE_AUDIO_WS_PORT = 6763
+DEFAULT_BATCH_PORT = 6764
+DEFAULT_BATCH_IDLE_SECONDS = 300.0
+BATCH_HOST = '127.0.0.1'
+BATCH_WINDOW_SECONDS_TENSORRT = 30.0
+BATCH_WINDOW_SECONDS_ORT = 19.0
+TYPING_ENABLED_MESSAGE = 'TYPING_ENABLED'
+TYPING_DISABLED_MESSAGE = 'TYPING_DISABLED'
 PARENT_CHECK_INTERVAL_SECONDS = 1
 AUDIO_RESTART_DELAY_SECONDS = 2
 
@@ -89,9 +99,10 @@ def _stamp():
 # ====== Model loading ======
 # All paths default to the same layout the offline pipeline uses, overridable
 # via env vars so the same binary runs from a docker mount or from a native uv
-# venv pointed at D:/repos/fastvoice.
-MODEL_DIR   = os.environ.get('FASTVOICE_MODEL_DIR',   'D:/repos/fastvoice/model')
-RESULTS_DIR = os.environ.get('FASTVOICE_RESULTS_DIR', 'D:/repos/fastvoice/results')
+# venv using this checkout.
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL_DIR   = os.environ.get('FASTVOICE_MODEL_DIR',   os.path.join(_REPO_DIR, 'model'))
+RESULTS_DIR = os.environ.get('FASTVOICE_RESULTS_DIR', os.path.join(_REPO_DIR, 'results'))
 
 # Hypothesis carries punctuation? NeMo parakeet does. Used by main.ts to skip its
 # sentence-break injection on continuation chunks.
@@ -111,7 +122,14 @@ from gpu_arch import (
 _argParser = argparse.ArgumentParser(description='Streaming Parakeet-TDT transcriber.')
 add_gpu_argument(_argParser)
 add_precision_argument(_argParser)
+_argParser.add_argument('--port', type=int, default=DEFAULT_WEBSOCKET_PORT, help='websocket port the typing client connects to')
+_argParser.add_argument('--remote-audio-port', type=int, default=DEFAULT_REMOTE_AUDIO_WS_PORT, help='websocket port that accepts remote 16 kHz int16 PCM')
+_argParser.add_argument('--batch-port', type=int, default=DEFAULT_BATCH_PORT, help='HTTP port of the batch transcription API')
+_argParser.add_argument('--batch-idle-seconds', type=float, default=DEFAULT_BATCH_IDLE_SECONDS, help='batch transcription only runs after this long without typed text')
+_argParser.add_argument('--no-mic', action='store_true', help='do not capture the microphone; audio only arrives over the remote audio port')
+_argParser.add_argument('--no-session-dump', action='store_true', help='do not write finished sessions to the sound folder')
 ARGS = _argParser.parse_args()
+WEBSOCKET_PORT = ARGS.port
 
 GPU_ARCH = resolve_gpu_arch(ARGS.gpu)
 PRECISION = resolve_precision(GPU_ARCH, ARGS.precision)
@@ -254,6 +272,10 @@ class _OrtTranscriber(_Transcriber):
         return self.greedy.run(enc_outs[0], encoder_steps(real_T))
 
 
+MODEL_LOCK = threading.Lock()
+lastTypedWallSec = 0.0
+typingClients = {}
+
 model = None
 def loadModel():
     global model
@@ -278,6 +300,7 @@ onOutputText = placeholder
 
 lastEmittedChar = ''
 sessionEmittedAny = False
+speechSessionId = 0
 
 # Global dup-guard state: the last word we actually typed and when its audio
 # ended. Persists across passes AND across sessions; only aged out by the time
@@ -296,7 +319,7 @@ def _normalizeWordText(s: str) -> str:
 
 import json as _json
 def writeOutput(text):
-    global lastEmittedChar, sessionEmittedAny
+    global lastEmittedChar, sessionEmittedAny, lastTypedWallSec
     if not text:
         return
     while '  ' in text:
@@ -305,8 +328,10 @@ def writeOutput(text):
         text = text.lstrip(' ')
     if not text:
         return
+    lastTypedWallSec = time.time()
     message = _json.dumps({
         'text': text,
+        'sessionId': speechSessionId,
         'continuation': sessionEmittedAny,
         'punctuation': MODEL_PRODUCES_PUNCTUATION,
     })
@@ -362,8 +387,8 @@ sessionFirstProcessProgSec = 0.0
 LOG_HEADER_EVERY = 10
 _logLineCount = 0
 LOG_HEADER = (
-    'program start | session start | decode time | session buffer-to-encode delay | avg callback-to-dequeue lag | realtime factor | text\n'
-    'total  sess  dec  buflag qlag   rtfx  text'
+    'program start | session start | decode time | session buffer-to-encode delay | avg callback-to-dequeue lag | realtime factor | max word volume | avg word volume | text\n'
+    'total  sess  dec  buflag qlag   rtfx  maxvol avgvol text'
 )
 
 
@@ -403,6 +428,8 @@ _initSessionDumpIndex()
 import wave as _wave
 def _dumpSessionWave():
     global _sessionDumpIndex
+    if ARGS.no_session_dump:
+        return
     if not audioBuffer:
         return
     if not sessionStarted:
@@ -452,6 +479,17 @@ def _isRevisionOfTypedWord(startProg, endProg, text) -> bool:
             bestOverlap = overlap
             best = typed
     return best is not None and best['norm'] != norm
+
+
+def _peakRms(samples):
+    if samples.size == 0:
+        return 0.0
+    window = max(1, int(WORD_RMS_WINDOW_SECONDS * SAMPLE_RATE))
+    if samples.size < window:
+        return float(np.sqrt(np.mean(samples ** 2)))
+    frameCount = samples.size // window
+    frames = samples[:frameCount * window].reshape(frameCount, window)
+    return float(np.sqrt(np.mean(frames ** 2, axis=1)).max())
 
 
 def bufferEndProgSec():
@@ -526,7 +564,8 @@ def _onChunkConsole(chunk):
         coloredParts.append(f"{color}{x['text']}{COLOR_RESET}")
     print(
         f"{COLOR_ECHO}{m['nowProg']:5.1f} {m['sessSec']:5.1f} {m['transcribeElapsed']:4.2f}  "
-        f"{m['bufLagSec']:5.2f}  {m['qLagSec']:5.3f} {m['rtfx']:4.1f}X{COLOR_RESET} "
+        f"{m['bufLagSec']:5.2f}  {m['qLagSec']:5.3f} {m['rtfx']:4.1f}X "
+        f"{m['maxRms']:6.3f} {m['avgRms']:6.3f}{COLOR_RESET} "
         + ' '.join(coloredParts)
     )
 
@@ -537,10 +576,17 @@ def _onChunkWrite(chunk):
     emitItems = [x for x in chunk['words'] if x['bucket'] == 'emit']
     if not emitItems:
         return
+    emittedProgSec = max(emittedProgSec, emitItems[-1]['endProg'])
+    peakRms = chunk['metrics']['maxRms']
+    if peakRms < SILENCE_THRESHOLD:
+        dropped = ' '.join(x['text'] for x in emitItems)
+        print(f'{_stamp()} dropped below-threshold chunk: peak word volume {peakRms:.3f} < '
+              f'SILENCE_THRESHOLD {SILENCE_THRESHOLD:.3f} over '
+              f'{emitItems[0]["startProg"]:.2f}s..{emitItems[-1]["endProg"]:.2f}s: {dropped!r}')
+        return
     text = ' '.join(x['text'] for x in emitItems).strip()
     if text:
         writeOutput(' ' + text)
-    emittedProgSec = max(emittedProgSec, emitItems[-1]['endProg'])
     for x in emitItems:
         norm = _normalizeWordText(x['text'])
         if norm:
@@ -563,7 +609,8 @@ def transcribeAndEmit(final):
 
     transcribeStart = time.time()
     try:
-        result = model.transcribe([audio_float32], timestamps=True)
+        with MODEL_LOCK:
+            result = model.transcribe([audio_float32], timestamps=True)
     except Exception as e:
         print(f'Transcribe error: {e!r}')
         return
@@ -600,10 +647,7 @@ def transcribeAndEmit(final):
 
         sStart = max(0, int(w['start'] * SAMPLE_RATE))
         sEnd = min(audio_float32.size, int(w['end'] * SAMPLE_RATE))
-        if sEnd > sStart:
-            wordRms = float(np.sqrt(np.mean(audio_float32[sStart:sEnd] ** 2)))
-        else:
-            wordRms = 0.0
+        wordRms = _peakRms(audio_float32[sStart:sEnd]) if sEnd > sStart else 0.0
         quiet = wordRms < SILENCE_THRESHOLD
 
         wMid = (wStartProg + wEndProg) / 2
@@ -620,6 +664,7 @@ def transcribeAndEmit(final):
             'endProg': wEndProg,
             'bucket': bucket,
             'quiet': quiet,
+            'rms': wordRms,
             'revised': bucket == 'echo' and _isRevisionOfTypedWord(wStartProg, wEndProg, w['word']),
         })
 
@@ -646,11 +691,14 @@ def transcribeAndEmit(final):
         lastTypedWordEndProg = w['endProg']
 
     nowProg = time.time() - PROGRAM_START_TIME
+    rmsValues = [w['rms'] for w in classified]
     chunk = {
         'words': classified,
         'final': final,
         'metrics': {
             'nowProg': nowProg,
+            'maxRms': max(rmsValues) if rmsValues else 0.0,
+            'avgRms': (sum(rmsValues) / len(rmsValues)) if rmsValues else 0.0,
             'sessSec': nowProg - sessionFirstAudioProgSec,
             'transcribeElapsed': transcribeElapsed,
             'bufLagSec': sessionFirstProcessProgSec - sessionFirstAudioProgSec,
@@ -666,6 +714,7 @@ def transcribeAndEmit(final):
 
 
 def streamingLoop():
+    global speechSessionId
     global audioBuffer, audioBufferQueueLags, bufferStartProgSec, sessionStarted, silenceCount, lastTranscribeProgSec, sessionFirstAudioProgSec
 
     while True:
@@ -684,6 +733,13 @@ def streamingLoop():
             audioBufferQueueLags.append(queueLag)
             if loud >= SILENCE_THRESHOLD:
                 sessionStarted = True
+                speechSessionId += 1
+                # Send before inference so the client can capture focus at speech onset.
+                onOutputText(_json.dumps({
+                    'event': 'speech-start',
+                    'sessionId': speechSessionId,
+                    'text': '',
+                }))
             else:
                 while len(audioBuffer) > PRE_START_SILENCE_KEEP:
                     bufferStartProgSec += len(audioBuffer[0]) / SAMPLE_RATE
@@ -749,21 +805,24 @@ def recognize_audio():
         hasError = False
         time.sleep(AUDIO_RESTART_DELAY_SECONDS)
 
-threading.Thread(target=recognize_audio, daemon=True).start()
-
-
 # ====== WebSocket server ======
 import websocket_server
 server = websocket_server.WebsocketServer('127.0.0.1', WEBSOCKET_PORT)
 
 def new_client(client, server):
+    typingClients[client['id']] = True
     print(f"New client connected: {client['id']}")
 
 def client_left(client, server):
+    typingClients.pop(client['id'], None)
     print(f"Client disconnected: {client['id']}")
 
 def message_received(client, server, message):
     print(f"Client {client['id']} sent message: {message}")
+    if message == TYPING_ENABLED_MESSAGE:
+        typingClients[client['id']] = True
+    elif message == TYPING_DISABLED_MESSAGE:
+        typingClients[client['id']] = False
 
 server.set_fn_new_client(new_client)
 server.set_fn_client_left(client_left)
@@ -775,6 +834,34 @@ def onOutputText(text):
 print('STARTING_LISTENING')
 threading.Thread(target=server.run_forever, daemon=True).start()
 
+if ARGS.no_mic:
+    print('Microphone capture disabled (--no-mic); audio only arrives over the remote audio port')
+    threading.Thread(target=streamingLoop, daemon=True).start()
+else:
+    threading.Thread(target=recognize_audio, daemon=True).start()
+
+
+from batch_api import BatchService, start_batch_server
+
+def _batchLiveState():
+    return {
+        'typingEnabled': any(list(typingClients.values())),
+        'sessionActive': sessionStarted,
+        'lastTypedWallSec': lastTypedWallSec,
+    }
+
+def _batchTranscribeWindow(audio):
+    return model.transcribe([audio], timestamps=True)[0].timestamp['word']
+
+start_batch_server(BATCH_HOST, ARGS.batch_port, BatchService(
+    _batchTranscribeWindow,
+    MODEL_LOCK,
+    _batchLiveState,
+    BATCH_WINDOW_SECONDS_ORT if GPU_ARCH.backend == BACKEND_DIRECTML else BATCH_WINDOW_SECONDS_TENSORRT,
+    ARGS.batch_idle_seconds,
+    MODEL_DISPLAY_NAME,
+))
+
 
 # ====== Remote PCM audio over WebSocket ======
 # Accepts raw 16 kHz / mono / int16 PCM from a separate source (e.g. the
@@ -783,7 +870,7 @@ threading.Thread(target=server.run_forever, daemon=True).start()
 # in exactly the format audio_capture.py produces, so the transcribe loop
 # doesn't need to know it's coming from a different source.
 REMOTE_AUDIO_WS_HOST = '127.0.0.1'
-REMOTE_AUDIO_WS_PORT = 6763
+REMOTE_AUDIO_WS_PORT = ARGS.remote_audio_port
 
 def _runRemoteAudioServer():
     import asyncio

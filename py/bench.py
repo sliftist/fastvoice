@@ -35,6 +35,8 @@ from run_trt import (
     tokens_to_words,
 )
 
+REPO_DIR = Path(__file__).resolve().parent.parent
+
 WINDOWS = (128, 256, 512, 768, 1024, 1536, 1920, 2048, 4096)
 LIMIT_WINDOWS = (1024, 1408, 1536, 1792, 1920, 1984, 2016, 2048, 2560, 3072, 4096)
 RUNS_PER_WINDOW = 6
@@ -284,9 +286,9 @@ def main():
     ap.add_argument('mode', choices=sorted(MODES))
     ap.add_argument('--encoder', default=None, help='encoder ONNX under --model-dir')
     ap.add_argument('--provider', default=None, choices=['cpu', 'cuda', 'dml'])
-    ap.add_argument('--model-dir',   default=os.environ.get('FASTVOICE_MODEL_DIR', 'D:/repos/fastvoice/model'))
-    ap.add_argument('--data-dir',    default=os.environ.get('FASTVOICE_DATA_DIR', 'D:/repos/fastvoice/testdata'))
-    ap.add_argument('--results-dir', default=os.environ.get('FASTVOICE_RESULTS_DIR', 'D:/repos/fastvoice/results'))
+    ap.add_argument('--model-dir',   default=os.environ.get('FASTVOICE_MODEL_DIR', str(REPO_DIR / 'model')))
+    ap.add_argument('--data-dir',    default=os.environ.get('FASTVOICE_DATA_DIR', str(REPO_DIR / 'testdata')))
+    ap.add_argument('--results-dir', default=os.environ.get('FASTVOICE_RESULTS_DIR', str(REPO_DIR / 'results')))
     ap.add_argument('--graph-opt', default=None, choices=sorted(GRAPH_OPT_LEVELS),
                     help='ORT graph optimization level; lower it to keep a fusion from rewriting the graph')
     ap.add_argument('--child-window', type=int, default=0,

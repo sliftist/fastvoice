@@ -42,6 +42,8 @@ from gpu_arch import (
 
 # Mel-frame bounds for the encoder. ~64 ≈ 0.64s of audio, ~4096 ≈ 41s.
 ENCODER_T_MIN, ENCODER_T_OPT, ENCODER_T_MAX = 64, 512, 4096
+MIN_WORKSPACE_MB = 512
+VRAM_HEADROOM_MB = 768
 
 
 def profile_shapes(profile: str) -> list[tuple[str, tuple, tuple, tuple]]:
@@ -91,7 +93,19 @@ def build(onnx_path: Path, out_path: Path, profile: str,
             raise RuntimeError(f'failed to parse {onnx_path}')
 
     config = builder.create_builder_config()
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb * 1024 * 1024)
+    effective_workspace_bytes = workspace_mb * 1024 * 1024
+    try:
+        from cuda.bindings import runtime as cudart
+        err, free_bytes, _ = cudart.cudaMemGetInfo()
+        if err == cudart.cudaError_t.cudaSuccess:
+            budget_bytes = max(
+                MIN_WORKSPACE_MB * 1024 * 1024,
+                int(free_bytes) - VRAM_HEADROOM_MB * 1024 * 1024,
+            )
+            effective_workspace_bytes = min(effective_workspace_bytes, budget_bytes)
+    except Exception:
+        pass
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, effective_workspace_bytes)
     if fp16:
         config.set_flag(trt.BuilderFlag.FP16)
 

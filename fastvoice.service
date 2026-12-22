@@ -1,0 +1,13 @@
+[Unit]
+Description=fastvoice: streaming Parakeet-TDT-FP8 transcriber
+RequiresMountsFor=/mnt/pool
+After=pipewire.service pipewire-pulse.service
+
+[Service]
+WorkingDirectory=/mnt/pool/repos/fastvoice
+ExecStart=/usr/bin/yarn voice
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

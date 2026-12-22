@@ -7,6 +7,7 @@ A serialized TensorRT engine is tied to the architecture it was built on: an Ada
 Engines are name-tagged rather than kept in per-arch directories so the untagged files an older build produced still resolve for Ada without a migration step.
 """
 import argparse
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -115,6 +116,10 @@ EXTRA_DIRECTML = 'directml'
 
 PCI_VENDOR_NVIDIA = 0x10DE
 
+# TensorRT plans are tied to the OS as well as the architecture, and the checkout can be shared by a dual-boot
+# machine, so Linux engines get their own names. Windows keeps the original ones.
+PLATFORM_ENGINE_TAG = 'linux' if sys.platform.startswith('linux') else ''
+
 # DXGI_ADAPTER_FLAG_SOFTWARE — the Basic Render Driver, present on every machine and never what we want.
 _DXGI_ADAPTER_FLAG_SOFTWARE = 2
 _DXGI_ERROR_NOT_FOUND = 0x887A0002 - (1 << 32)
@@ -145,12 +150,30 @@ def add_gpu_argument(ap: argparse.ArgumentParser) -> None:
     )
 
 
+def _linux_adapters() -> list[tuple[int, str]]:
+    found = []
+    for device in sorted(Path('/sys/bus/pci/devices').glob('*')):
+        try:
+            # PCI base class 0x03 = display controller.
+            if int((device / 'class').read_text(), 16) >> 16 != 0x03:
+                continue
+            vendor = int((device / 'vendor').read_text(), 16)
+            product = int((device / 'device').read_text(), 16)
+        except (OSError, ValueError):
+            continue
+        found.append((vendor, f'PCI {device.name} {vendor:04x}:{product:04x}'))
+    return found
+
+
 def adapters() -> list[tuple[int, str]]:
-    """(pci_vendor_id, description) for every physical GPU present, via DXGI. Empty off Windows.
+    """(pci_vendor_id, description) for every physical GPU present, via DXGI (sysfs on Linux).
 
     DXGI rather than the display-adapter registry class: the registry keeps the driver entries of cards that
     have since been pulled out of the machine, so a box that used to have a GeForce still claims one.
     """
+    if sys.platform.startswith('linux'):
+        return _linux_adapters()
+
     import ctypes
     from ctypes import wintypes
 
@@ -390,7 +413,8 @@ def tagged_engine_name(name: str, arch: GpuArch) -> str:
     path = Path(name)
     if path.suffix != '.engine' or not arch.engine_tag:
         return name
-    return str(path.with_name(f'{path.stem}.{arch.engine_tag}{path.suffix}'))
+    tag = f'{arch.engine_tag}.{PLATFORM_ENGINE_TAG}' if PLATFORM_ENGINE_TAG else arch.engine_tag
+    return str(path.with_name(f'{path.stem}.{tag}{path.suffix}'))
 
 
 def engine_candidates(name: str, arch: GpuArch) -> list[str]:
@@ -398,6 +422,6 @@ def engine_candidates(name: str, arch: GpuArch) -> list[str]:
     tagged = tagged_engine_name(name, arch)
     if tagged == name:
         return [name]
-    if arch.accepts_untagged_engines:
+    if arch.accepts_untagged_engines and not PLATFORM_ENGINE_TAG:
         return [tagged, name]
     return [tagged]
