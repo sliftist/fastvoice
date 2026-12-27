@@ -230,13 +230,6 @@ const onText = runInSerial(async function onText(
         }
     }
 
-    // Log every string handed to typeText so we can diff against voice2's
-    // console hypothesis lines and pin down where any duplicate is born.
-    try {
-        fs.appendFileSync("typed.log", new Date().toISOString() + " " + JSON.stringify(text) + "\n");
-    } catch (err) {
-        console.error("typed.log write failed:", (err as Error).stack ?? err);
-    }
     await typeText(target, text);
 
     // Update lastTypedChar to the last non-whitespace char of what we just typed,

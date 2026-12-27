@@ -335,13 +335,6 @@ def writeOutput(text):
         'continuation': sessionEmittedAny,
         'punctuation': MODEL_PRODUCES_PUNCTUATION,
     })
-    try:
-        from datetime import datetime as _dt, timezone as _tz
-        stamp = _dt.now(_tz.utc).isoformat().replace('+00:00', 'Z')
-        with open('emitted.log', 'a', encoding='utf-8') as _f:
-            _f.write(f'{stamp} {_json.dumps(text)}\n')
-    except Exception as _e:
-        print(f'emitted.log write failed: {_e}')
     onOutputText(message)
     lastEmittedChar = text[-1]
     sessionEmittedAny = True

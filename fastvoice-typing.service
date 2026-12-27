@@ -7,6 +7,9 @@ PartOf=graphical-session.target
 [Service]
 WorkingDirectory=/mnt/pool/repos/fastvoice
 ExecStart=/usr/bin/yarn start
+# What is said is never stored: the output holds the transcribed text, so it stays out of the journal.
+StandardOutput=null
+StandardError=null
 Restart=always
 RestartSec=2
 

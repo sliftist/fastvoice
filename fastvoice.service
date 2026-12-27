@@ -5,7 +5,10 @@ After=pipewire.service pipewire-pulse.service
 
 [Service]
 WorkingDirectory=/mnt/pool/repos/fastvoice
-ExecStart=/usr/bin/yarn voice
+ExecStart=/usr/bin/yarn voice --no-session-dump
+# What is said is never stored: the output holds the transcribed text, so it stays out of the journal.
+StandardOutput=null
+StandardError=null
 Restart=always
 RestartSec=2
 
