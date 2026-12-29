@@ -97,23 +97,39 @@ export function swallowKeyInHyprland(code: number) {
 
 // ====== Beep ======
 
+const BEEP_SAMPLE_RATE = 48000;
+const BEEP_AMPLITUDE = 0.125;
+const BYTES_PER_SAMPLE = 2;
+
+/** A tone as signed 16-bit mono samples. */
+function toneSamples(frequency: number, durationMs: number): Buffer {
+    const count = Math.round(BEEP_SAMPLE_RATE * durationMs / 1000);
+    const samples = Buffer.alloc(count * BYTES_PER_SAMPLE);
+    for (let i = 0; i < count; i++) {
+        const value = Math.sin(2 * Math.PI * frequency * i / BEEP_SAMPLE_RATE) * BEEP_AMPLITUDE;
+        samples.writeInt16LE(Math.round(value * 32767), i * BYTES_PER_SAMPLE);
+    }
+    return samples;
+}
+
 /** Plays a tone through the sound server, or straight to the sound card if there isn't one. */
 export function beep(frequency: number, durationMs: number): Promise<void> {
-    let output = ["-f", "pulse", "default"];
+    // Not ffmpeg for the sound server: it exits without waiting for what it sent to be played, which cut the whole beep off.
+    let command = "pacat";
+    let args = ["--playback", "--raw", "--format=s16le", `--rate=${BEEP_SAMPLE_RATE}`, "--channels=1", "--client-name=fastvoice", "--stream-name=Beep"];
     if (!fs.existsSync(`${process.env.XDG_RUNTIME_DIR}/pulse/native`)) {
         // Prefer a USB headset; card 0 is often an HDMI output.
         const cards = fs.readdirSync("/proc/asound").filter(x => /^card\d+$/.test(x));
         const card = cards.find(x => fs.existsSync(`/proc/asound/${x}/usbid`)) || cards[0] || "card0";
-        output = ["-f", "alsa", `plughw:${card.slice("card".length)},0`];
+        command = "ffmpeg";
+        args = ["-loglevel", "error", "-f", "s16le", "-ar", String(BEEP_SAMPLE_RATE), "-ac", "1", "-i", "pipe:0", "-ac", "2", "-f", "alsa", `plughw:${card.slice("card".length)},0`];
     }
     return new Promise(resolve => {
-        const player = child_process.spawn("ffmpeg", [
-            "-loglevel", "error", "-nostdin",
-            "-f", "lavfi", "-i", `sine=frequency=${frequency}:duration=${durationMs / 1000}:sample_rate=48000`,
-            "-ac", "2", ...output,
-        ], { stdio: ["ignore", "ignore", "pipe"] });
+        const player = child_process.spawn(command, args, { stdio: ["pipe", "ignore", "pipe"] });
         player.stderr.on("data", (data: Buffer) => console.warn("beep: " + data.toString().trim()));
-        player.on("error", err => console.warn("beep:", err.message));
+        player.on("error", err => console.warn("beep:", err.stack));
+        player.stdin.on("error", err => console.warn("beep:", err.stack));
         player.on("close", () => resolve());
+        player.stdin.end(toneSamples(frequency, durationMs));
     });
 }
